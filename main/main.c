@@ -9,62 +9,18 @@
 #include "freertos/task.h"
 #include "freertos/queue.h"
 
-#include "driver/i2c_master.h"
-// #include "driver/i2c_types.h"
-// #include "driver/i2c.h"
-#include "driver/gpio.h"
-
 #include "esp_http_server.h"
 #include "esp_event.h"
 #include "esp_log.h"
-
 #include "esp_wifi.h"
-#include "esp_event.h"
-
 #include "nvs_flash.h"
+
+#include "driver/gpio.h"
+
+#include "led_matrix.h"
 
 static const char *TAG = "MINITOP";
 static const char *TAG_WIFI = "WIFI_INFO";
-static const char *TAG_LEDS = "LED_INFO";
-
-// FROM IS31FL3741 STEMMA (LED MATRIX) DOCS:
-// fSCL Serial-clock frequency - 400 - 1000 kHz
-// TODO export I2C configs to headers file
-// TODO export 12C code to external file
-// ***** I2C CONFIGS *****
-#define I2C_CONTROLLER_SCL_IO GPIO_NUM_8
-#define I2C_CONTROLLER_SDA_IO GPIO_NUM_9
-#define I2C_CONTROLLER_NUM I2C_NUM_0
-#define I2C_CONTROLLER_TX_BUF_DISABLE 0
-#define I2C_CONTROLLER_RX_BUF_DISABLE 0   
-#define I2C_FREQ_HZ_MAX 1000000 // max speed of IS31FL3741 STEMMA (1000kHz)
-#define I2C_FREQ_HZ_MIN 400000 // min speed of IS31FL3741 STEMMA (400kHz)
-#define TEMP 100000
-#define I2C_CONTROLLER_FREQ_HZ TEMP
-#define I2C_CONTROLLER_TIMEOUT_MS       1000
-
-/*
-* A0 - 0 to write, 1 to read
-* A7:A3 - 01100 hard coded
-* A2:A1 - ADDR connected to GND, ADDR = 00
-*/
-#define IS31FL3741_ADDR_W 0x30
-// #define IS31FL3741_ADDR_R 0x61
-// #define IS31FL3741_ADDR_W 0x00
-
-// kilometers per second
-#define PWN1_R 0x00
-#define PWN2_R 0x01
-#define LED1_R 0x02
-#define LED2_R 0x03
-#define FUNC_R 0x04
-
-#define FDH_WRITE_CMD 0xC5
-
-// gamma correction or whatever the fuck that means
-#define RED_GAMMA 0xFF
-#define GREEN_GAMMA 0x64
-#define BLUE_GAMMA 0x8C
 
 // ***** KEY MATRIX CONFIGS *****
 #define ROWS 2
@@ -90,175 +46,6 @@ typedef struct {
 } key_event_t;
 
 // QueueHandle_t key_event_queue;
-
-// user perspective
-typedef struct {
-    uint8_t row;
-    uint8_t col;
-} led_coords_t;
-
-// code perspective
-typedef struct {
-    uint8_t page;
-    uint8_t addr;
-} led_mapping_t;
-
-// rgb data
-typedef struct {
-    uint8_t led_r;
-    uint8_t led_g;
-    uint8_t led_b;
-} rgb_t;
-
-/**
- * @brief led coordinate to page {0, 1} and addr
- * if scaling, offset page by 2
- * row/col 0-indext
- */
-// void coord_to_mapping(led_coords_t * coords, led_mapping_t * mapping) {
-//     if (coords->col <= 10u && coords->row <= 6u) {
-//         mapping->page = 0x00;
-//         mapping->addr = coords->col + (coords->row * 10u);
-//     } else {
-//         mapping->page = 0x01;
-
-//         // bottom side of page 1
-//         if (coords->col <= 10u) {
-//             mapping->addr = coords->col + ((coords->row - 6u) * 10u);
-//         } else {
-//             mapping->addr = ((coords->col - 10u) + (coords->row * 10u)) + 0x59;
-//         }
-//     }
-// }
-
-/**
- * @brief i2c master initialization
- */
-void i2c_controller_init(i2c_master_bus_handle_t *bus_handle, i2c_master_dev_handle_t *dev_handle) {
-    i2c_master_bus_config_t bus_config = {
-        .i2c_port = I2C_CONTROLLER_NUM,
-        .sda_io_num = I2C_CONTROLLER_SDA_IO,
-        .scl_io_num = I2C_CONTROLLER_SCL_IO,
-        .clk_source = I2C_CLK_SRC_DEFAULT,
-        .glitch_ignore_cnt = 7,
-        .flags.enable_internal_pullup = true,
-    };
-    ESP_ERROR_CHECK(i2c_new_master_bus(&bus_config, bus_handle));
-
-    // init IS31FL3741 I2C
-    i2c_device_config_t dev_config = {
-        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
-        .device_address = IS31FL3741_ADDR_W,
-        .scl_speed_hz = I2C_CONTROLLER_FREQ_HZ,
-    };
-    ESP_ERROR_CHECK(i2c_master_bus_add_device(*bus_handle, &dev_config, dev_handle));
-}
-
-/**
- * @brief set brightness of led
- * 
- */
-// static esp_err_t set_led_brightness(i2c_master_dev_handle_t dev_handle, uint8_t *data, size_t len) {
-//     // get led page and addr
-//     // set FEh to write
-//     // set FDh to page
-//     // set brightness
-//     return ESP_OK;
-// }
-
-/**
- * @brief Read a byte from a IS31FL3741 registers
- */
-static esp_err_t is31fl3741_register_read(i2c_master_dev_handle_t dev_handle, uint8_t reg_addr, uint8_t *data) {
-    uint8_t data_tx = reg_addr;
-    return i2c_master_transmit_receive(
-        dev_handle, 
-        &data_tx, 1, 
-        data, 1, 
-        -1
-    );
-    // return i2c_master_receive(
-    //     dev_handle,
-    //     data,
-    //     1,
-    //     -1
-    // ); 
-}
-
-/**
- * @brief Write a byte to a IS31FL3741 register
- * FDh Command Register (W)
- * - 0x00, 0x01 PWN Register
- * - 0x02, 0x03 Scaling Register
- * - 0x04 Function Register
- * FEh Command Register Write Lock (R/W)
- * F0h Interrupt Mask Register (W)
- * F1h Interrupt Status Register (R)
- * FCh ID Register  (R)
- * a human wrote this btw
- */
-static esp_err_t is31fl3741_register_write(i2c_master_dev_handle_t dev_handle, uint8_t reg_addr, uint8_t data) {
-    uint8_t write_buf[2] = {reg_addr, data};
-    return i2c_master_transmit(
-        dev_handle, 
-        write_buf, 
-        2, 
-        // I2C_CONTROLLER_TIMEOUT_MS / portTICK_PERIOD_MS
-        -1
-    );
-}
-
-void is31fl3741_init(i2c_master_dev_handle_t dev_handle){
-    uint8_t data_rd;
-    ESP_ERROR_CHECK(is31fl3741_register_read(dev_handle, 0xFC, &data_rd));
-    ESP_LOGI(TAG_LEDS, "we good fam. %02x\n", data_rd);
-
-    ESP_ERROR_CHECK(is31fl3741_register_write(dev_handle, 0xFE, FDH_WRITE_CMD));
-    // Switch to Page 4 (Function Page)
-    ESP_ERROR_CHECK(is31fl3741_register_write(dev_handle, 0xFD, 0x04));
-    // Set Configuration Register (0x00) to 0x01 (Normal Operation)
-    ESP_ERROR_CHECK(is31fl3741_register_write(dev_handle, 0x00, 0x01));
-    // Set Global Current Control (0x01) to 0xFF (Max brightness)
-    ESP_ERROR_CHECK(is31fl3741_register_write(dev_handle, 0x01, 0x1F));
-
-    // scaling for all leds, page 2 and 3
-    ESP_ERROR_CHECK(is31fl3741_register_write(dev_handle, 0xFE, FDH_WRITE_CMD)); 
-    ESP_ERROR_CHECK(is31fl3741_register_write(dev_handle, 0xFD, 0x02));
-    for (int i = 0; i < 171; i++) {
-        ESP_ERROR_CHECK(is31fl3741_register_write(dev_handle, i, 0xFF));
-    }
-
-    ESP_ERROR_CHECK(is31fl3741_register_write(dev_handle, 0xFE, FDH_WRITE_CMD)); 
-    ESP_ERROR_CHECK(is31fl3741_register_write(dev_handle, 0xFD, 0x03));          
-    for (int i = 0; i < 171; i++) {
-        ESP_ERROR_CHECK(is31fl3741_register_write(dev_handle, i, 0xFF));
-    }
-}
-
-
-static void write_matrix_led(i2c_master_dev_handle_t dev_handle, uint8_t linear_idx, uint8_t pwm_val) {
-    uint8_t page = (linear_idx < 171) ? 0x00 : 0x01;
-    uint8_t addr = (linear_idx < 171) ? linear_idx : (linear_idx - 171);
-    
-    is31fl3741_register_write(dev_handle, 0xFE, FDH_WRITE_CMD); // unlock
-    is31fl3741_register_write(dev_handle, 0xFD, page); // set page
-    is31fl3741_register_write(dev_handle, addr, pwm_val); // set value
-}
-
-// gets color data and writes to matrix
-static esp_err_t set_led_color(i2c_master_dev_handle_t dev_handle, rgb_t *data, led_coords_t *coords) {
-    if (coords->col > 13 || coords->row > 8) return ESP_FAIL;
-
-    // Calculate absolute index for R, G, and B based on the physical wiring
-    uint8_t idx = (coords->col * 27) + coords->row;
-
-    // Push the colors to the hardware
-    write_matrix_led(dev_handle, idx, data->led_r);
-    write_matrix_led(dev_handle, idx+9, data->led_g);
-    write_matrix_led(dev_handle, idx+18, data->led_b);
-
-    return ESP_OK;
-}
 
 // void led_matrix_task(void *arg) {
 //     key_event_t event;
@@ -396,25 +183,8 @@ esp_err_t wifi_init(){
 
 void app_main() {
 
-    ESP_ERROR_CHECK(nvs_flash_init());
-    ESP_ERROR_CHECK(esp_event_loop_create_default());
-
-    i2c_master_bus_handle_t bus_handle;
-    i2c_master_dev_handle_t dev_handle;
-    i2c_controller_init(&bus_handle, &dev_handle);
-    is31fl3741_init(dev_handle);
-
-
-    ESP_ERROR_CHECK(is31fl3741_register_write(dev_handle, 0xFE, FDH_WRITE_CMD)); 
-    ESP_ERROR_CHECK(is31fl3741_register_write(dev_handle, 0xFD, 0x00));
-    for (int i = 0; i < 171; i++) {
-        ESP_ERROR_CHECK(is31fl3741_register_write(dev_handle, i, 0x00));
-    }
-    ESP_ERROR_CHECK(is31fl3741_register_write(dev_handle, 0xFE, FDH_WRITE_CMD)); 
-    ESP_ERROR_CHECK(is31fl3741_register_write(dev_handle, 0xFD, 0x01));          
-    for (int i = 0; i < 171; i++) {
-        ESP_ERROR_CHECK(is31fl3741_register_write(dev_handle, i, 0x00));
-    }
+    // ESP_ERROR_CHECK(nvs_flash_init());
+    // ESP_ERROR_CHECK(esp_event_loop_create_default());
 
     // key_matrix_init();
     // key_event_queue = xQueueCreate(10, sizeof(key_event_t));
@@ -437,48 +207,58 @@ void app_main() {
     //     NULL
     // );
 
-    ESP_ERROR_CHECK(wifi_init());
+    // ESP_ERROR_CHECK(wifi_init());
+    // // TODO: only if wifi connected
+    // xTaskCreate(
+    //     http_server_task,
+    //     "http_server_task",
+    //     4096,
+    //     NULL,
+    //     4,
+    //     NULL
+    // );
+    // ESP_LOGI(TAG, "web app started");
 
-    // TODO: only if wifi connected
-    xTaskCreate(
-        http_server_task,
-        "http_server_task",
-        4096,
-        NULL,
-        4,
-        NULL
-    );
+    led_matrix_init();
+    ESP_LOGI(TAG, "led matrix initialized");
 
-    ESP_LOGI(TAG, "app started");
+    // led_coords_t coords;
+    // rgb_t data;
 
-    // ESP_ERROR_CHECK(i2c_master_bus_rm_device(dev_handle));
-    // ESP_ERROR_CHECK(i2c_del_master_bus(bus_handle));
-    // ESP_LOGI(TAG, "I2C de-initialized successfully");
+    // data.led_r = 0xFF;
+    // data.led_g = 0x00;
+    // data.led_b = 0x00;
 
-    led_coords_t coords;
-    rgb_t data;
-    data.led_r = 0xFF;
-    data.led_g = 0xFF;
-    data.led_b = 0xFF;
+    // write_matrix_led(dev_handle, 0, data.led_r);
+    // // write_matrix_led(dev_handle, 1, data.led_g);
+    // // write_matrix_led(dev_handle, 2, data.led_b);
         
-    while (true) {
-        for (uint16_t led = 0; led < 351; led++) {
-            // coords.row = led / 13;
-            // coords.col = led % 13;
-            // set_led_color(dev_handle, &data, &coords);
+    // while (true) {
+    //     // for (uint16_t idx = 0; idx < 351; idx+=3) {
+    //     for (uint16_t idx = 0; idx < 351; idx++) {
+    //         // coords.row = idx % 13;
+    //         // coords.col = idx / 13;
+    //         // if ((idx/3) % 2) {
+    //         //     write_matrix_led(dev_handle, idx+1, data.led_r);
+    //         // } else {
+    //         //     write_matrix_led(dev_handle, idx+2, data.led_r);
+    //         // }
 
-            // uint16_t idx = (coords.col * 27) + coords.row;
-            uint16_t idx = led;
-            uint8_t page = (idx < 180) ? 0x00 : 0x01;
-            uint8_t addr = (idx < 180) ? idx : (idx - 180);
-            
-            printf("LED addr 0x%02x and page 0x%02x\n", addr, page);
-            ESP_ERROR_CHECK(is31fl3741_register_write(dev_handle, 0xFE, FDH_WRITE_CMD)); // unlock
-            ESP_ERROR_CHECK(is31fl3741_register_write(dev_handle, 0xFD, page)); // set page
-            ESP_ERROR_CHECK(is31fl3741_register_write(dev_handle, addr, 0xFF)); // set value
+    //         write_matrix_led(dev_handle, idx, 0x7f);
+    //         vTaskDelay(pdMS_TO_TICKS(300));
+    //         write_matrix_led(dev_handle, idx, 0x00);
+    //         ESP_LOGI(TAG, "at index %d\n", idx);
+    //     }
 
-            vTaskDelay(pdMS_TO_TICKS(100));
-        }
-        vTaskDelay(pdMS_TO_TICKS(1000));
-    }
+    //     // for (uint8_t row = 0; row < 9u; row++){
+    //     //     for (uint8_t col = 0; col < 13u; col++) {
+    //     //         coords.row = row;
+    //     //         coords.col = col;
+
+    //     //         set_led_color(dev_handle, &data, &coords);
+    //     //         vTaskDelay(pdMS_TO_TICKS(300));
+    //     //     }
+    //     // }
+    //     // data.led_r = ~data.led_r;
+    // }
 }
